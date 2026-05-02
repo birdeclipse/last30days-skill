@@ -91,6 +91,48 @@ def slugify(value: str) -> str:
     return slug or "last30days"
 
 
+def _expand_output_template(template: str, report: schema.Report, emit: str) -> str:
+    """Expand template placeholders ({YYYY-MM}, {topic-slug}, {ext}, ...).
+
+    Used when LAST30DAYS_OUTPUT_TEMPLATE env var is set so callers (like
+    OpenClaw) can route output into a dated vault layout without patching code.
+    """
+    from datetime import datetime
+    now = datetime.now()
+    extension = "json" if emit == "json" else "html" if emit == "html" else "md"
+    return (
+        template
+        .replace("{YYYY-MM}", now.strftime("%Y-%m"))
+        .replace("{YYYY}", now.strftime("%Y"))
+        .replace("{MM}", now.strftime("%m"))
+        .replace("{DD}", now.strftime("%d"))
+        .replace("{topic-slug}", slugify(report.topic))
+        .replace("{topic}", slugify(report.topic))
+        .replace("{ext}", extension)
+    )
+
+
+def _build_vault_frontmatter(report: schema.Report) -> str:
+    """YAML frontmatter for vault-bound markdown briefings.
+
+    Only emitted when LAST30DAYS_OUTPUT_TEMPLATE is active (i.e. user opted
+    into vault layout). Plain --save-dir runs keep the legacy raw content.
+    """
+    from datetime import date as _date
+    sources = sorted(getattr(report, "items_by_source", {}) or {})
+    topic = (report.topic or "").replace('"', '\\"')
+    fm = [
+        "---",
+        f'title: "{topic}"',
+        f"date: {_date.today().isoformat()}",
+        "tags: [news-watch, last30days]",
+        f"sources: [{', '.join(sources)}]",
+        "---",
+        "",
+    ]
+    return "\n".join(fm)
+
+
 def save_output(
     report: schema.Report,
     emit: str,
@@ -99,21 +141,29 @@ def save_output(
     synthesis_md: str | None = None,
 ) -> Path:
     from datetime import datetime
-    path = Path(save_dir).expanduser().resolve()
-    path.mkdir(parents=True, exist_ok=True)
-    slug = slugify(report.topic)
-    extension = "json" if emit == "json" else "html" if emit == "html" else "md"
-    raw_label = "raw-html" if emit == "html" else "raw"
-    suffix_part = f"-{suffix}" if suffix else ""
-    out_path = path / f"{slug}-{raw_label}{suffix_part}.{extension}"
-    if out_path.exists():
-        out_path = path / f"{slug}-{raw_label}{suffix_part}-{datetime.now().strftime('%Y-%m-%d')}.{extension}"
+    base = Path(save_dir).expanduser().resolve()
+    template = os.environ.get("LAST30DAYS_OUTPUT_TEMPLATE")
+    if template:
+        rel = _expand_output_template(template, report, emit)
+        out_path = base / rel
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        base.mkdir(parents=True, exist_ok=True)
+        slug = slugify(report.topic)
+        extension = "json" if emit == "json" else "html" if emit == "html" else "md"
+        raw_label = "raw-html" if emit == "html" else "raw"
+        suffix_part = f"-{suffix}" if suffix else ""
+        out_path = base / f"{slug}-{raw_label}{suffix_part}.{extension}"
+        if out_path.exists():
+            out_path = base / f"{slug}-{raw_label}{suffix_part}-{datetime.now().strftime('%Y-%m-%d')}.{extension}"
     # Markdown saves keep the complete debug artifact. JSON and HTML preserve
     # their requested wire format so file extensions match their content.
     if emit in {"json", "html"}:
         content = emit_output(report, emit, synthesis_md=synthesis_md)
     else:
         content = render.render_full(report)
+        if template and emit in {"compact", "md"}:
+            content = _build_vault_frontmatter(report) + content
     out_path.write_text(content, encoding="utf-8")
     return out_path
 
@@ -174,16 +224,32 @@ def emit_comparison_output(
 def compute_save_path_display(save_dir: str, topic: str, suffix: str, emit: str) -> str:
     """Compute the user-friendly save path string that will be shown in the footer.
 
-    Uses ~ when the saved file is under the user's home directory; otherwise
-    returns the absolute path.
+    Honors LAST30DAYS_OUTPUT_TEMPLATE when set; otherwise uses the legacy
+    ``<slug>-raw[-suffix].<ext>`` filename.
     """
     from pathlib import Path as _Path
+    from datetime import datetime
     path = _Path(save_dir).expanduser().resolve()
-    slug = slugify(topic)
     extension = "json" if emit == "json" else "html" if emit == "html" else "md"
-    raw_label = "raw-html" if emit == "html" else "raw"
-    suffix_part = f"-{suffix}" if suffix else ""
-    raw = path / f"{slug}-{raw_label}{suffix_part}.{extension}"
+    template = os.environ.get("LAST30DAYS_OUTPUT_TEMPLATE")
+    if template:
+        now = datetime.now()
+        rel = (
+            template
+            .replace("{YYYY-MM}", now.strftime("%Y-%m"))
+            .replace("{YYYY}", now.strftime("%Y"))
+            .replace("{MM}", now.strftime("%m"))
+            .replace("{DD}", now.strftime("%d"))
+            .replace("{topic-slug}", slugify(topic))
+            .replace("{topic}", slugify(topic))
+            .replace("{ext}", extension)
+        )
+        raw = path / rel
+    else:
+        slug = slugify(topic)
+        raw_label = "raw-html" if emit == "html" else "raw"
+        suffix_part = f"-{suffix}" if suffix else ""
+        raw = path / f"{slug}-{raw_label}{suffix_part}.{extension}"
     try:
         home = _Path.home().resolve()
         relative = raw.relative_to(home)
@@ -871,6 +937,14 @@ def main() -> int:
             sys.stderr.flush()
     except Exception:
         pass
+
+    # Vault default: when --save-dir is not given on the CLI, fall back to
+    # LAST30DAYS_OUTPUT_DIR (so OpenClaw / cron runs land in the user's
+    # configured vault automatically).
+    if not args.save_dir:
+        env_dir = os.environ.get("LAST30DAYS_OUTPUT_DIR")
+        if env_dir:
+            args.save_dir = env_dir
 
     fun_level = config.get("FUN_LEVEL", "medium").lower()
     footer_save_path = None

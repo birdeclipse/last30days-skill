@@ -276,6 +276,24 @@ def extract_safari_cookies(
         return None
 
 
+def extract_edge_cookies(
+    domain: str, cookie_names: List[str]
+) -> Optional[Dict[str, str]]:
+    """Extract cookies from Microsoft Edge (Chromium) for the given domain.
+
+    macOS only — Edge uses Chrome's v10 encryption with its own keychain entry.
+    """
+    if platform.system() != "Darwin":
+        logger.debug("Edge cookie extraction only supported on macOS")
+        return None
+    try:
+        from .chrome_cookies import extract_edge_cookies_macos
+        return extract_edge_cookies_macos(domain, cookie_names)
+    except Exception as exc:
+        logger.debug("Edge cookie extraction failed: %s", exc)
+        return None
+
+
 def extract_cookies(
     browser: str, domain: str, cookie_names: list[str]
 ) -> Optional[dict[str, str]]:
@@ -345,6 +363,7 @@ def extract_cookies_with_source(
         "firefox": extract_firefox_cookies,
         "chrome": extract_chrome_cookies,
         "safari": extract_safari_cookies,
+        "edge": extract_edge_cookies,
     }
 
     if browser != "auto":
@@ -360,7 +379,7 @@ def extract_cookies_with_source(
     # Auto mode: try browsers in platform-appropriate order
     system = platform.system()
     if system == "Darwin":
-        order = ["chrome", "firefox", "safari"]
+        order = ["chrome", "edge", "firefox", "safari"]
     elif system == "Linux":
         order = ["firefox"]
     else:

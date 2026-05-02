@@ -265,10 +265,19 @@ def get_config() -> dict[str, Any]:
         ('FROM_BROWSER', None),
         ('SETUP_COMPLETE', None),
         ('INCLUDE_SOURCES', ''),
+        # Vault output routing (read by save_output / watchlist for OpenClaw runs)
+        ('LAST30DAYS_OUTPUT_DIR', None),
+        ('LAST30DAYS_OUTPUT_TEMPLATE', None),
     ]
 
     for key, default in keys:
         config[key] = os.environ.get(key) or merged_env.get(key, default)
+
+    # Propagate vault-routing keys to os.environ so subprocesses (watchlist →
+    # last30days.py) inherit them without an explicit pass-through.
+    for _propagate in ('LAST30DAYS_OUTPUT_DIR', 'LAST30DAYS_OUTPUT_TEMPLATE'):
+        if config.get(_propagate) and not os.environ.get(_propagate):
+            os.environ[_propagate] = str(config[_propagate])
 
     # Track which config source was used
     if project_env_path:

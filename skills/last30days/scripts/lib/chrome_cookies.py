@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 # Chrome cookie DB location on macOS
 CHROME_COOKIES_DB = Path.home() / "Library" / "Application Support" / "Google" / "Chrome" / "Default" / "Cookies"
 
+# Microsoft Edge (Chromium) cookie DB location on macOS — same v10 encryption as Chrome
+EDGE_COOKIES_DB = Path.home() / "Library" / "Application Support" / "Microsoft Edge" / "Default" / "Cookies"
+EDGE_KEYCHAIN_SERVICE = "Microsoft Edge Safe Storage"
+CHROME_KEYCHAIN_SERVICE = "Chrome Safe Storage"
+
 # Chrome v10 encryption constants
 CHROME_SALT = b"saltysalt"
 CHROME_PBKDF2_ITERATIONS = 1003
@@ -29,37 +34,37 @@ CHROME_KEY_LENGTH = 16
 CHROME_IV_HEX = "20" * 16
 
 
-def _get_chrome_encryption_key() -> Optional[bytes]:
-    """Retrieve Chrome's encryption passphrase from macOS Keychain.
+def _get_chrome_encryption_key(service: str = CHROME_KEYCHAIN_SERVICE) -> Optional[bytes]:
+    """Retrieve a Chromium-family encryption passphrase from macOS Keychain.
 
-    Calls `security find-generic-password` which may trigger a system dialog
-    on first access.
+    Defaults to Chrome's keychain service; pass ``service="Microsoft Edge Safe Storage"``
+    for Edge or any other Chromium variant.
 
     Returns the raw passphrase bytes, or None on failure.
     """
     try:
         result = subprocess.run(
-            ["security", "find-generic-password", "-w", "-s", "Chrome Safe Storage"],
+            ["security", "find-generic-password", "-w", "-s", service],
             capture_output=True,
             text=True,
             timeout=10,
         )
         if result.returncode != 0:
-            logger.info("Chrome Keychain access denied or Chrome not installed: %s", result.stderr.strip())
+            logger.info("Keychain access denied or browser not installed (%s): %s", service, result.stderr.strip())
             return None
         passphrase = result.stdout.strip()
         if not passphrase:
-            logger.info("Chrome Keychain returned empty passphrase")
+            logger.info("Keychain returned empty passphrase for %s", service)
             return None
         return passphrase.encode("utf-8")
     except FileNotFoundError:
         logger.info("'security' command not found — not on macOS?")
         return None
     except subprocess.TimeoutExpired:
-        logger.info("Chrome Keychain access timed out")
+        logger.info("Keychain access timed out for %s", service)
         return None
     except Exception as e:
-        logger.info("Failed to get Chrome encryption key: %s", e)
+        logger.info("Failed to get encryption key for %s: %s", service, e)
         return None
 
 
@@ -165,36 +170,30 @@ def _get_db_version(cursor: sqlite3.Cursor) -> int:
     return 0
 
 
-def extract_chrome_cookies_macos(domain: str, cookie_names: list[str]) -> Optional[dict[str, str]]:
-    """Extract cookies from Chrome on macOS.
-
-    Copies the locked Cookies database to a temp file, reads specified cookies,
-    and decrypts v10-encrypted values using the Keychain-stored key.
-
-    Args:
-        domain: Cookie domain to match (e.g., ".twitter.com", ".x.com")
-        cookie_names: List of cookie names to extract
-
-    Returns:
-        Dict mapping cookie name to decrypted value, or None on failure.
-        Only includes cookies that were successfully found and decrypted.
-    """
-    if not CHROME_COOKIES_DB.exists():
-        logger.info("Chrome cookies database not found at %s", CHROME_COOKIES_DB)
+def _extract_chromium_cookies_macos(
+    db_path: Path,
+    keychain_service: str,
+    browser_label: str,
+    domain: str,
+    cookie_names: list[str],
+) -> Optional[dict[str, str]]:
+    """Shared Chromium-family cookie extractor (Chrome, Edge, Brave, etc.)."""
+    if not db_path.exists():
+        logger.info("%s cookies database not found at %s", browser_label, db_path)
         return None
 
     # Get encryption key from Keychain
-    passphrase = _get_chrome_encryption_key()
+    passphrase = _get_chrome_encryption_key(keychain_service)
     aes_key = _derive_aes_key(passphrase) if passphrase else None
 
-    # Copy DB to temp file (Chrome locks the original)
+    # Copy DB to temp file (browser locks the original)
     tmp_fd = None
     tmp_path = None
     try:
         tmp_fd, tmp_path = tempfile.mkstemp(suffix=".sqlite")
-        shutil.copy2(str(CHROME_COOKIES_DB), tmp_path)
+        shutil.copy2(str(db_path), tmp_path)
     except Exception as e:
-        logger.info("Failed to copy Chrome cookies database: %s", e)
+        logger.info("Failed to copy %s cookies database: %s", browser_label, e)
         if tmp_path:
             try:
                 Path(tmp_path).unlink(missing_ok=True)
@@ -247,19 +246,33 @@ def extract_chrome_cookies_macos(domain: str, cookie_names: list[str]) -> Option
         conn.close()
 
         if not results:
-            logger.info("No matching cookies found in Chrome for domain %s", domain)
+            logger.info("No matching cookies found in %s for domain %s", browser_label, domain)
             return None
 
         return results
 
     except sqlite3.Error as e:
-        logger.info("Failed to read Chrome cookies database: %s", e)
+        logger.info("Failed to read %s cookies database: %s", browser_label, e)
         return None
     except Exception as e:
-        logger.info("Unexpected error reading Chrome cookies: %s", e)
+        logger.info("Unexpected error reading %s cookies: %s", browser_label, e)
         return None
     finally:
         try:
             Path(tmp_path).unlink(missing_ok=True)
         except Exception:
             pass
+
+
+def extract_chrome_cookies_macos(domain: str, cookie_names: list[str]) -> Optional[dict[str, str]]:
+    """Extract cookies from Chrome on macOS."""
+    return _extract_chromium_cookies_macos(
+        CHROME_COOKIES_DB, CHROME_KEYCHAIN_SERVICE, "Chrome", domain, cookie_names
+    )
+
+
+def extract_edge_cookies_macos(domain: str, cookie_names: list[str]) -> Optional[dict[str, str]]:
+    """Extract cookies from Microsoft Edge (Chromium) on macOS."""
+    return _extract_chromium_cookies_macos(
+        EDGE_COOKIES_DB, EDGE_KEYCHAIN_SERVICE, "Edge", domain, cookie_names
+    )

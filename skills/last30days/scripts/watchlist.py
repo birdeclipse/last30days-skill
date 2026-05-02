@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -19,7 +20,34 @@ SCRIPT_DIR = Path(__file__).parent.resolve()
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import store
-from lib import schema
+from lib import render, schema
+
+
+def _vault_save_md(report: schema.Report) -> Path | None:
+    """Render the report as markdown into LAST30DAYS_OUTPUT_DIR if configured.
+
+    Returns the saved path, or None when no vault dir is set or rendering fails.
+    Failures are non-fatal — watchlist runs must still record findings to SQLite.
+    """
+    base_dir = os.environ.get("LAST30DAYS_OUTPUT_DIR")
+    if not base_dir:
+        return None
+    try:
+        # Lazy import so an unbroken `import last30days` is not required for
+        # users who never set the vault env vars.
+        import last30days as _l30
+        rendered = render.render_full(report)
+        template = os.environ.get(
+            "LAST30DAYS_OUTPUT_TEMPLATE", "{YYYY-MM}/{topic-slug}.md"
+        )
+        rel = _l30._expand_output_template(template, report, "md")
+        out_path = Path(base_dir).expanduser().resolve() / rel
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(_l30._build_vault_frontmatter(report) + rendered, encoding="utf-8")
+        return out_path
+    except Exception as exc:
+        sys.stderr.write(f"[last30days] vault save failed: {exc}\n")
+        return None
 
 
 # --- Webhook Delivery Functions ---
@@ -211,17 +239,24 @@ def _run_topic(topic: dict) -> dict:
             findings_new=counts["new"],
             findings_updated=counts["updated"],
         )
-        
+
+        # Vault output: render markdown briefing into LAST30DAYS_OUTPUT_DIR
+        # when configured. Non-fatal — SQLite is still the source of truth.
+        vault_path = _vault_save_md(report)
+
         # Deliver webhook notification if configured
         _deliver_findings(topic["name"], counts)
-        
-        return {
+
+        result_payload = {
             "topic": topic["name"],
             "status": "completed",
             "new": counts["new"],
             "updated": counts["updated"],
             "duration": duration,
         }
+        if vault_path is not None:
+            result_payload["vault_path"] = str(vault_path)
+        return result_payload
     except subprocess.TimeoutExpired:
         duration = time.time() - start_time
         store.update_run(
